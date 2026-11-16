@@ -39,6 +39,32 @@ impl Workspace {
 }
 
 #[test]
+fn selected_environment_is_forwarded_by_name_without_secret_values() {
+    let w = Workspace::new();
+    w.command()
+        .env("VAMPIRE_TEST_SECRET", "secret-with-spaces-$-quotes")
+        .args([
+            "--profile",
+            "coding-agent",
+            "--capture-env",
+            "true",
+            "--pass-env",
+            "VAMPIRE_TEST_SECRET",
+            "--dry-run",
+            "--",
+            "echo",
+            "ok",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--setenv=VAMPIRE_TEST_SECRET"))
+        .stdout(predicate::str::contains(
+            "VAMPIRE_TEST_SECRET=${VAMPIRE_TEST_SECRET}",
+        ))
+        .stdout(predicate::str::contains("secret-with-spaces-$-quotes").not());
+}
+
+#[test]
 fn detects_existing_agent_state_without_unrelated_credentials() {
     let w = Workspace::new();
     for path in [

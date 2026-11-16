@@ -34,9 +34,25 @@ cargo coverage-html     # opens HTML report in browser
 
 ## Architecture
 
-- **Single binary**: All code is in `src/main.rs`
+- **Single binary**: CLI/configuration live in `src/main.rs`; `src/inherited.rs` implements optional descriptor transfer; `src/watch.rs` implements observation and reporting
 - **CLI parsing**: Uses `clap` with derive macros
-- **Core functionality**: Builds and executes `systemd-run` commands with appropriate flags, then replaces the current process via `execvp`
+- **Core functionality**: Builds and executes `systemd-run` commands. Normally replaces the process via `execvp`; with `--inherit-fd`, supervises the launcher while transferring descriptors into the service through SCM_RIGHTS
+
+### Watch mode
+
+`playpen watch [OPTIONS] -- COMMAND [ARGS...]` reuses `Run` and `Config` through
+`launch`. Without a profile/preset, its four namespace protections default off.
+It supervises `systemd-run`, runs `strace -f -yy` inside a private named service,
+and reports exact-path filesystem events, outgoing socket endpoints, best-effort
+DNS correlations, and cgroup resources. Resources include tracing overhead.
+`ExecStopPost` invokes the internal `--watch-finalize` helper to save cgroup v2
+counters before cleanup. JSON reports are private and never overwrite files.
+Watch rejects custom units, descriptor transfer, and dry-run. `--path-depth N`
+groups terminal filesystem paths by component depth from `/`, deduplicating paths
+and merging access labels; JSON always preserves exact paths and original labels.
+Its observations are not a complete policy or a security boundary. Tests live in
+`tests/test_watch.rs` and `tests/fixtures/watch_probe.py`; live tests are ignored
+by default and can be run with `cargo test --test test_watch -- --include-ignored`.
 
 ### Key Dependencies
 
@@ -47,6 +63,8 @@ cargo coverage-html     # opens HTML report in browser
 | `anyhow` | Error handling |
 | `atty` | TTY detection for `--pty` flag |
 | `shellexpand` | Shell-style environment variable expansion for profile paths |
+| `serde`, `serde_json` | Watch reports and resolver response parsing |
+| `signal-hook` | Watch termination handling |
 
 ### Core Logic Flow
 
@@ -173,7 +191,9 @@ Unit and integration test coverage is automatically merged. The CI workflow at `
 
 ## Project Organization
 
-- **`src/main.rs`** — Single binary source
+- **`src/main.rs`** — CLI parsing, profiles, configuration, and command construction
+- **`src/inherited.rs`** — Same-open-file-description transfer into named services
+- **`tests/test_launcher.rs`** — Named units, runtime flags, fail-closed receiver, and lock inheritance after launcher death
 - **`tests/`** — Integration tests (`test_home_access.rs`, `test_npm_project.rs`, `test_profiles.rs`, `test_coding_agent.rs`, `test_coding_agent_live.rs`, `test_network.rs`, `test_disk_io.rs`)
 - **`.cargo/config.toml`** — Cargo aliases (`coverage`, `coverage-html`)
 - **`plans/`** — Design documents and implementation plans (e.g., `PROFILES_PLAN.md`)
@@ -186,4 +206,4 @@ When a commit removes or renames a key type or function named in this file, upda
 
 - **Linux only**: Depends on `systemd-run` and `execvp`.
 - **Environment escaping**: Legacy capture uses literal double quotes (`--setenv=KEY="VAL"`). The coding-agent profile instead passes separate `KEY=value` arguments through `env -i`, with systemd environment expansion disabled.
-- **Execvp**: The process is replaced; `systemd-run` becomes the running process. This means normal `return`/`exit` from `main()` only happens on `--dry-run` or errors before `execvp`.
+- **Execvp**: Without descriptor transfer, `systemd-run` replaces Playpen. With `--inherit-fd`, Playpen supervises it until service completion, while an internal receiver execs the actual command with the transferred descriptors. Descriptor numbers may change; open-file descriptions and flock ownership are preserved. `--pass-env NAME` forwards only selected names without putting their values in argv.

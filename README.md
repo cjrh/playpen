@@ -60,6 +60,14 @@ Options:
           Limit disk write bandwidth only; overrides --disk-limit for writes
   -q, --quiet
 
+      --unit <NAME>
+          Caller-selected transient service identity, for cancellation and recovery
+      --inherit-fd <FD>
+          Pass an open descriptor into the service, preserving its open-file description
+      --pass-env <NAME>
+          Forward a selected environment variable by name, without its value in argv
+      --runtime-max <DURATION>
+          Maximum service runtime, using systemd duration syntax
       --capture-env <CAPTURE_ENV>
           [default: false] [possible values: true, false]
       --capture-path <CAPTURE_PATH>
@@ -104,7 +112,130 @@ Options:
           Print help
   -V, --version
           Print version
+
+Observe access and resources: playpen watch [OPTIONS] -- COMMAND [ARGS...]
+Use playpen watch --help for details.
 ```
+
+## Observing application access
+
+Use `watch` to collect evidence for a sandbox profile:
+
+```bash
+playpen watch claude
+playpen watch --report claude-watch.json -- claude
+playpen watch --profile coding-agent -- claude
+```
+
+Requires `strace`, cgroup v2, and a systemd user manager. The command keeps its
+normal terminal input/output. On exit or Ctrl-C, Playpen prints a report to
+stderr and returns the command's exit status (128 + signal for termination).
+Without a profile or `--current-dir-only`, the four namespace protections default
+off so observation does not hide host paths; explicit restriction flags still
+apply. Other environment defaults remain unchanged: use `--capture-env true` if
+the command needs your shell environment, and treat that as a separate security
+choice. With a profile, access denials are included in the report.
+
+For a shorter terminal filesystem report, use `--path-depth N`:
+
+```bash
+playpen watch --path-depth 3 --report cargo-watch.json -- cargo build
+```
+
+Depth counts path components from `/`: at depth 3,
+`/home/caleb/project/src/main.rs` becomes `/home/caleb/project`. Shorter paths
+stay unchanged; depth 0 groups everything under `/`. Grouped paths are
+deduplicated and their access labels merged: `read` for read opens, `write`
+for writable opens or filesystem mutations, or both. Metadata, execution, and
+failed/missing/denied attempts remain separate labels. These are observations,
+not recursive permission requirements. Without the flag, terminal output stays
+exact. JSON reports always retain exact paths and the original access labels.
+
+The report includes:
+
+- Exact filesystem paths: read/write opens, metadata checks, execution, mutations,
+  missing files, and denied attempts. Writable opens indicate requested access,
+  not proof that bytes were written. Relative paths are resolved from observed
+  working directories and directory descriptors; symlink aliases and shared
+  working-directory changes between threads can make attribution incomplete.
+- Outgoing connection and datagram endpoints, including Unix sockets and failed
+  attempts. DNS replies and systemd-resolved replies provide best-effort hostname
+  correlations. Cached/encrypted DNS, other resolver protocols, and truncated
+  responses may leave IP-only endpoints. No URLs or payloads appear in the report.
+- Peak cgroup memory, total CPU time, and peak CPU utilization over approximately
+  one-second intervals. Short runs may have no CPU utilization sample. **Resource
+  figures include strace and the small final-accounting helper.**
+
+`--report PATH` additionally saves JSON with exact paths, endpoints, DNS
+correlations, resource measurements, and warnings. The file is created with mode
+0600 and existing files are never overwritten. Raw traces are stored in a private
+temporary directory and deleted afterward. They can contain sensitive command
+arguments and socket data; a forced kill or crash may leave temporary files.
+Playpen cannot print a report if Playpen itself receives SIGKILL.
+
+Watch follows descendants, adds tracing overhead, and is not a security boundary.
+It does not observe work delegated to existing external processes, and does not
+track every content read, write, or memory-mapped access. Exercise several real
+workflows before drafting a profile; a single run is not a complete permission
+specification. Watch currently rejects `--unit`, descriptor transfer, and
+`--dry-run`. It does not automatically generate or apply profiles.
+
+Try the synthetic workload (temporary files under `/tmp` and `~/.cache`, a child
+process, a missing-file probe, memory allocation, and CPU work):
+
+```bash
+cargo run -- watch --report probe.json -- python3 tests/fixtures/watch_probe.py
+# Also make a public HTTPS request:
+cargo run -- watch --report probe-network.json -- python3 tests/fixtures/watch_probe.py --network
+# Run the local systemd integration tests:
+cargo test --test test_watch -- --include-ignored
+```
+
+## Supervisor integration
+
+Callers such as Vampire can select a unique transient service name with
+`--unit NAME.service`. Named units use `--collect` and a five-second stop
+timeout. Use `systemctl --user stop NAME.service` to stop the entire service,
+not just its `systemd-run` launcher. Names must be simple ASCII service names;
+do not reuse a name while an earlier run may still exist. `--runtime-max 30s`
+adds an independent systemd runtime limit.
+
+`--inherit-fd FD` (repeatable, at most 64 descriptors above stderr) requires
+`--unit`. It transfers the **same open-file descriptions** into the service
+using SCM_RIGHTS; reopening a lock-file path would not preserve flock locks.
+The caller must make each selected descriptor inheritable when spawning
+Playpen. Descriptor **numbers may change** inside the service: this is useful
+for inherited lock ownership, not an arbitrary numbered-descriptor protocol.
+The service and its descendants retain the descriptors across exec; user code
+cannot start before the transfer succeeds. Closing or killing the launcher
+does not release descriptors already held by the service.
+
+Transfer uses a private temporary socket directory and an internal Playpen
+receiver. The executable and socket directory are explicitly mounted into the
+service, including with PrivateTmp/ProtectHome enabled. A failed or timed-out
+transfer fails closed and requests service cleanup. The temporary directory
+is cleaned on normal exit; SIGKILL may leave a `playpen-fds-*` directory in the
+host temporary directory. This is a same-user coordination protocol, not a
+security boundary against other hostile processes running as that user.
+
+With `--profile coding-agent`, `--pass-env NAME` forwards a selected, already-set
+variable by name through systemd and into the sanitized child environment.
+Its value does not appear in Playpen's command arguments or dry-run output,
+even with `--capture-env true`. The child's environment still contains the
+value, so this is not protection from the child itself. Host session-bus and
+SSH-agent variables cannot be forwarded this way. Ordinary profile defaults
+and the existing GH_TOKEN forwarding continue to apply.
+
+Example (descriptor 9 must already be open and inheritable):
+
+```bash
+playpen --profile coding-agent --unit vampire-example.service \\
+  --inherit-fd 9 --pass-env VAMPIRE_RUN_ID --runtime-max 30s -- pi
+```
+
+These integration options are new development features, not part of the
+previously installed 0.3.5 binary. No installed executable is updated by
+changing this checkout.
 
 ## Demo
 
@@ -772,10 +903,27 @@ a good example of how to use `playpen` in a pipeline.
 
 ## Dependencies
 
-This only works on Linux and requires the `systemd` service manager.
-In particular, it uses the `systemd-run` command to launch the
-processes in a cgroup with the given limits. As such, `playpen`
-is a shallow wrapper around `systemd-run`.
+Playpen requires Linux, systemd, and a running systemd user manager.
+`systemd-run` must be on PATH; `watch` and descriptor-transfer supervision
+also use `systemctl`.
+
+Additional requirements depend on the feature:
+
+| Feature | System requirements |
+|---------|---------------------|
+| `playpen watch` | `strace` on PATH and the unified cgroup v2 hierarchy mounted at `/sys/fs/cgroup`. The host must permit tracing child processes with `ptrace`; restrictive containers or security policies may block it. |
+| `--profile coding-agent` | systemd **254+** (for `--expand-environment=no`) and GNU coreutils `env` with `-S` support (for forwarding `GH_TOKEN`). |
+| `--inherit-fd` | Linux Unix-domain sockets with `SCM_RIGHTS` descriptor passing; no additional external tool beyond systemd. |
+
+Install `strace` before using watch mode, for example:
+
+```bash
+sudo apt install strace     # Debian / Ubuntu
+sudo dnf install strace     # Fedora
+```
+
+Python 3 is needed only for the watch probe and live integration tests, not
+for watch itself.
 
 ## Recipes
 

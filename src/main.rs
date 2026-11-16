@@ -8,6 +8,9 @@ use std::ffi::CString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod inherited;
+mod watch;
+
 // ============ Profile Definitions ============
 
 /// A named bundle of resource limits and filesystem access tuned for a
@@ -427,11 +430,23 @@ fn agent_environment(
     env.entry("CLAUDE_CONFIG_DIR".to_string())
         .or_insert_with(|| format!("{home}/.claude"));
     let mut prefix = vec!["/usr/bin/env".to_string(), "-i".to_string()];
-    if forward_github_token {
+    let mut forwarded = cli.pass_env.clone();
+    if forward_github_token && !forwarded.iter().any(|key| key == "GH_TOKEN") {
+        forwarded.push("GH_TOKEN".to_string());
+    }
+    if !forwarded.is_empty() {
         // GNU env expands this from the service environment without exposing
         // the token in ExecStart, process arguments, or --dry-run output.
         // Expansion is literal: spaces/metacharacters in values aren't parsed.
-        prefix.extend(["-S".to_string(), "-- GH_TOKEN=${GH_TOKEN}".to_string()]);
+        for key in &forwarded {
+            env.remove(key);
+        }
+        let assignments = forwarded
+            .iter()
+            .map(|key| format!("{key}=${{{key}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        prefix.extend(["-S".to_string(), format!("-- {assignments}")]);
     } else {
         prefix.push("--".to_string());
     }
@@ -444,7 +459,7 @@ fn agent_environment(
 const PROFILE_HELP: &str = "Use a predefined resource and filesystem profile. Valid profiles: cargo, npm, pytest, python, uv, go, make, coding-agent, shell";
 
 #[derive(Parser)]
-#[command(version, about, long_about = None)]
+#[command(version, about, long_about = None, after_help = "Observe access and resources: playpen watch [OPTIONS] -- COMMAND [ARGS...]\nUse playpen watch --help for details.")]
 struct Run {
     #[clap(short, long)]
     memory_limit: Option<String>,
@@ -481,6 +496,26 @@ struct Run {
 
     #[clap(short, long, default_value = "false")]
     quiet: bool,
+
+    /// Caller-selected transient service identity, for cancellation and recovery.
+    #[arg(long, value_name = "NAME")]
+    unit: Option<String>,
+
+    /// Pass an open descriptor into the service, preserving its open-file description.
+    #[arg(long, value_name = "FD", requires = "unit")]
+    inherit_fd: Vec<i32>,
+
+    /// Forward a selected environment variable by name, without its value in argv.
+    #[arg(long, value_name = "NAME")]
+    pass_env: Vec<String>,
+
+    /// Maximum service runtime, using systemd duration syntax.
+    #[arg(long, value_name = "DURATION")]
+    runtime_max: Option<String>,
+
+    /// Internal descriptor receiver; never starts a second service.
+    #[arg(long, hide = true)]
+    receive_fds: Option<PathBuf>,
 
     #[arg(long, action = ArgAction::Set, value_parser = BoolishValueParser::new(), default_value = "false")]
     capture_env: bool,
@@ -901,12 +936,95 @@ fn shell_quote(s: &str) -> String {
 // ============ Main ============
 
 fn main() -> Result<()> {
-    let cli = Run::parse();
+    let mut args = std::env::args_os();
+    let executable = args.next().unwrap();
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--watch-finalize")) {
+        let path = args.next().context("missing accounting destination")?;
+        return watch::finalize(Path::new(&path));
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("watch")) {
+        let watch = watch::Watch::parse_from(
+            std::iter::once(executable).chain(std::env::args_os().skip(2)),
+        );
+        return launch(watch.run, Some(watch.report), watch.path_depth);
+    }
+    launch(Run::parse(), None, None)
+}
+
+fn launch(
+    mut cli: Run,
+    watch_report: Option<Option<PathBuf>>,
+    watch_path_depth: Option<usize>,
+) -> Result<()> {
+    if watch_report.is_some() {
+        if cli.command_and_args.is_empty() {
+            bail!("watch requires a command; use playpen watch -- COMMAND [ARGS...]");
+        }
+        if cli.dry_run {
+            bail!("watch does not support --dry-run; no command was started");
+        }
+        if !cli.inherit_fd.is_empty() || cli.receive_fds.is_some() || cli.unit.is_some() {
+            bail!(
+                "watch uses a private unit and does not yet support --unit or descriptor transfer"
+            );
+        }
+        if cli.profile.is_none() && !cli.current_dir_only {
+            cli.private_tmp.get_or_insert(false);
+            cli.private_devices.get_or_insert(false);
+            cli.protect_kernel_tunables.get_or_insert(false);
+            cli.protect_control_groups.get_or_insert(false);
+        }
+    }
+    if let Some(socket) = &cli.receive_fds {
+        return inherited::receive(socket, &cli.command_and_args);
+    }
+    if let Some(unit) = &cli.unit {
+        if !unit.ends_with(".service")
+            || unit.len() > 200
+            || !unit
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || unit.starts_with('-')
+        {
+            bail!("--unit must be a simple .service name of at most 200 bytes");
+        }
+    }
+    for key in &cli.pass_env {
+        if key.is_empty()
+            || key.as_bytes()[0].is_ascii_digit()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            bail!("--pass-env requires an environment variable name");
+        }
+        if std::env::var_os(key).is_none() {
+            bail!("--pass-env variable is not set: {key}");
+        }
+        if matches!(
+            key.as_str(),
+            "DBUS_SESSION_BUS_ADDRESS" | "SSH_AUTH_SOCK" | "SSH_AGENT_PID"
+        ) {
+            bail!("--pass-env refuses host control sockets: {key}");
+        }
+    }
+    if !cli.pass_env.is_empty() && cli.profile.as_deref() != Some("coding-agent") {
+        bail!("--pass-env currently requires --profile coding-agent");
+    }
     let config = Config::resolve(&cli)?;
 
     let mut parts = vec!["systemd-run".to_string()];
     let base_command = "--user --same-dir --wait --pipe";
     parts.extend(base_command.split_whitespace().map(String::from));
+    if let Some(unit) = &cli.unit {
+        parts.extend([format!("--unit={unit}"), "--collect".to_string()]);
+        parts.push("-pTimeoutStopSec=5s".to_string());
+    }
+    if let Some(duration) = &cli.runtime_max {
+        parts.push(format!("-pRuntimeMaxSec={duration}"));
+    }
+    for key in &cli.pass_env {
+        parts.push(format!("--setenv={key}"));
+    }
 
     // Include all env vars in the calling environment
     if !config.command_prefix.is_empty() {
@@ -944,6 +1062,32 @@ fn main() -> Result<()> {
     }
 
     parts.extend(config.to_systemd_args());
+    // The receiver runs before env -i and forwards the received descriptors
+    // through exec. Its private socket directory is exposed explicitly even
+    // with PrivateTmp/ProtectHome enabled.
+    let transfer = if cli.inherit_fd.is_empty() || cli.dry_run {
+        None
+    } else {
+        Some(inherited::Transfer::new(&cli.inherit_fd)?)
+    };
+    if let Some(transfer) = &transfer {
+        let executable = std::env::current_exe().context("resolve playpen executable")?;
+        parts.push(format!(
+            "-pBindReadOnlyPaths={}",
+            unit_path(&executable.to_string_lossy())
+        ));
+        parts.push(format!(
+            "-pBindPaths={}",
+            unit_path(&transfer.directory().to_string_lossy())
+        ));
+        parts.extend([
+            executable.to_string_lossy().into_owned(),
+            "--receive-fds".to_string(),
+            transfer.socket().to_string_lossy().into_owned(),
+            "--".to_string(),
+        ]);
+    }
+    let command_index = parts.len();
     parts.extend(config.command_prefix);
     parts.extend(cli.command_and_args.clone());
 
@@ -953,12 +1097,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(transfer) = transfer {
+        let status = transfer.run(
+            &parts,
+            cli.unit
+                .as_deref()
+                .context("descriptor transfer requires --unit")?,
+        )?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    if let Some(report) = watch_report {
+        let status = watch::run(parts, command_index, report.as_deref(), watch_path_depth)?;
+        std::process::exit(status);
+    }
+
     let execvp_args: Vec<CString> = parts
         .iter()
         .map(|s| CString::new(s.clone()).unwrap())
         .collect();
 
-    execvp(&execvp_args[0], &execvp_args)?;
-
-    Ok(())
+    execvp(&execvp_args[0], &execvp_args)
+        .map(|never| match never {})
+        .map_err(Into::into)
 }
