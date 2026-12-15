@@ -64,6 +64,10 @@ Options:
           Caller-selected transient service identity, for cancellation and recovery
       --inherit-fd <FD>
           Pass an open descriptor into the service, preserving its open-file description
+      --sockallow <NAME>
+          Allow host commands by name (repeatable, comma-separated). Enables playpen remote
+      --sockdeny <RULE>
+          Deny a command or exact arguments, with optional trailing * (repeatable)
       --pass-env <NAME>
           Forward a selected environment variable by name, without its value in argv
       --runtime-max <DURATION>
@@ -115,6 +119,7 @@ Options:
 
 Observe access and resources: playpen watch [OPTIONS] -- COMMAND [ARGS...]
 Use playpen watch --help for details.
+Run a permitted host command: playpen remote COMMAND [ARGS...]
 ```
 
 ## Observing application access
@@ -190,6 +195,79 @@ cargo run -- watch --report probe-network.json -- python3 tests/fixtures/watch_p
 # Run the local systemd integration tests:
 cargo test --test test_watch -- --include-ignored
 ```
+
+## Running host commands with `playpen remote`
+
+Inside a Playpen sandbox, **`gh status` runs in the sandbox**.
+**`playpen remote gh status` runs on the host**, where `gh` can use your
+existing login. The client streams stdout and stderr back to the sandbox
+and returns the command's exit status.
+
+Adding `--sockallow` keeps Playpen running for the life of the service.
+It creates a private Unix socket, makes `playpen` available on the sandbox's
+PATH and sets `PLAYPEN_SOCKET`. Playpen checks each request against your rules
+without prompting and removes the socket when the service ends. Without
+`--sockallow`, no broker starts.
+
+### Example with GitHub CLI
+
+Here the `coding-agent` profile keeps the host's GitHub CLI configuration
+and tokens out of Bash. The host is already signed in.
+
+```shell
+$ playpen \
+    --profile coding-agent \
+    --sockallow gh,ls,curl \
+    --sockdeny 'gh auth *' \
+    --sockdeny 'ls -lah' \
+    -- bash
+
+Running as unit: playpen-remote-916677.service
+Press ^] three times within 1s to disconnect TTY.
+
+bash-5.3$ gh status
+To get started with GitHub CLI, please run:  gh auth login
+Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.
+
+bash-5.3$ playpen remote gh status
+Assigned Issues                                                      │ Assigned Pull Requests
+....                                                                 │ .....
+
+bash-5.3$ playpen remote gh auth status
+playpen remote: command denied
+
+bash-5.3$ exit
+exit
+          Finished with result: exit-code
+Main processes terminated with: code=exited, status=126/n/a
+               Service runtime: 2min 1.064s
+             CPU time consumed: 116ms
+                   Memory peak: 14.8M (swap: 0B)
+$
+```
+
+The last request matched `gh auth *`, so Playpen returned **126** without
+running `gh`. Bash's `exit` with no argument reused that status, which is why
+systemd reported 126 for the whole session.
+
+### Permission rules and limits
+
+- `--sockallow` accepts comma-separated names and can be repeated. Names match
+  exactly. Playpen rejects paths and unlisted commands.
+- `--sockdeny` can be repeated and always wins. A name alone denies all uses.
+  `ls -lah` matches exactly those arguments. A final separate `*` matches zero
+  or more arguments, so `gh auth *` also denies bare `gh auth`.
+- Host commands inherit Playpen's launch directory, PATH and environment.
+  A sandbox `cd` has no effect on the host directory. Playpen passes UTF-8
+  arguments directly without shell evaluation.
+- Commands have no stdin or TTY. Playpen allows eight concurrent requests,
+  128 KiB of JSON per request and 30 seconds per command. Missing programs
+  return 127 and timeouts return 124. Use separately from `watch` and `--inherit-fd`.
+
+**Only allow tools you trust with host access.** Anyone with socket access
+can pass any arguments your rules permit. Host commands run outside the
+sandbox's filesystem and resource limits. Blocking `gh auth *` alone cannot
+prevent other operations from exposing sensitive data or changing your account.
 
 ## Supervisor integration
 
@@ -480,19 +558,8 @@ doesn't mount the host's GitHub CLI configuration or forward `GH_CONFIG_DIR`,
 even with `--capture-env true`. Explicit `--pass-env` and filesystem mounts
 still apply. Keep credentials outside the workspace and shared directories.
 
-If you use [Remote Commander](https://github.com/cjrh/remote-commander),
-share its client and Unix socket to request host-side commands under its
-permission rules. For example, with the server running and the client installed:
-
-```bash
-playpen --profile coding-agent \
-  --ro "$HOME/.local/bin/remote-command" \
-  --ro "$XDG_RUNTIME_DIR/remote-commander/control.sock" \
-  -- "$HOME/.local/bin/remote-command" gh status
-```
-
-The broker returns command output to the agent. Review its permissions before
-sharing the socket.
+To use the host's authenticated GitHub CLI from the sandbox, see
+[Running host commands with `playpen remote`](#running-host-commands-with-playpen-remote).
 
 #### Codex and nested sandboxes
 
@@ -500,14 +567,13 @@ Use `--no-daemon` to run Codex inside Playpen. Playpen's private `/tmp` can
 hide the shared Codex daemon's socket and cause startup to hang.
 
 Codex also sandboxes the commands it runs. Its network restrictions can block
-`remote-command` with `Operation not permitted` even when the socket is visible.
+`playpen remote` with `Operation not permitted` even when the socket is visible.
 If you encounter this conflict, you can let Playpen handle sandboxing for
 this session:
 
 ```bash
 playpen --profile coding-agent \
-  --ro "$HOME/.local/bin/remote-command" \
-  --ro "$XDG_RUNTIME_DIR/remote-commander/control.sock" \
+  --sockallow gh --sockdeny 'gh auth *' \
   -- codex --no-daemon --sandbox danger-full-access
 ```
 
@@ -936,7 +1002,7 @@ a good example of how to use `playpen` in a pipeline.
 ## Dependencies
 
 Playpen requires Linux, systemd, and a running systemd user manager.
-`systemd-run` must be on PATH; `watch` and descriptor-transfer supervision
+`systemd-run` must be on PATH. The broker, `watch` and descriptor transfer
 also use `systemctl`.
 
 Additional requirements depend on the feature:

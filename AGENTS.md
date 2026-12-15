@@ -73,7 +73,7 @@ by default and can be run with `cargo test --test test_watch -- --include-ignore
 3. Resolve resource limits and sandboxing into a `Config`; coding-agent also resolves its sanitized command environment here
 4. Add legacy environment capture for other profiles and TTY detection (`--pty`)
 5. Render `Config` to `systemd-run` properties and prepend its command environment, if any
-6. Execute via `execvp` to replace the current process with `systemd-run`
+6. Execute via `execvp` or supervise `systemd-run` for watch, descriptor transfer or remote commands.
 
 ### The `Config` Resolver
 
@@ -142,7 +142,10 @@ The coding-agent profile never automatically mounts GitHub CLI config.
 Exclude GH_CONFIG_DIR, GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and
 GITHUB_ENTERPRISE_TOKEN even during environment capture. Explicit --pass-env
 still forwards selected names. Playpen must not query the host keyring.
-Remote Commander client and socket mounts are opt-in through the launcher.
+The built-in broker in `src/broker.rs` is opt-in via `--sockallow`. It supervises
+the unit, mounts its private client directory and exposes PLAYPEN_SOCKET.
+`playpen remote` sends argv only. Allow names match exactly and `--sockdeny`
+rules take precedence. Host programs use the launcher's environment and cwd.
 
 ### Resource Limits
 
@@ -186,7 +189,7 @@ Unit and integration test coverage is automatically merged. The CI workflow at `
 - **Override precedence**: defaults < profile < `--current-dir-only` < explicit flags. Command-line order does not matter.
 - **Environment variable handling**: Supports capturing full environment (`--capture-env`) or just PATH (`--capture-path`, default). Filters out `DBUS_SESSION_BUS_ADDRESS` and exported Bash functions.
 - **TTY detection**: Automatically adds `--pty` when both stdin and stdout are TTYs.
-- **Systemd integration**: All process management is delegated to `systemd-run`. playpen itself is just a command builder.
+- **Systemd integration**: The service runs via `systemd-run`. Brokered host commands run directly under Playpen.
 - **Path expansion**: Profile paths use `shellexpand::env()` for `$HOME`, `$UID`, etc.
 - **Non-existent paths**: Silently skipped to avoid `systemd-run` failures on paths the user doesn't have.
 
@@ -194,6 +197,7 @@ Unit and integration test coverage is automatically merged. The CI workflow at `
 
 - **`src/main.rs`** — CLI parsing, profiles, configuration, and command construction
 - **`src/inherited.rs`** — Same-open-file-description transfer into named services
+- **`tests/test_broker.rs`** — Remote command policy, transport, lifecycle and an ignored live service test
 - **`tests/test_launcher.rs`** — Named units, runtime flags, fail-closed receiver, and lock inheritance after launcher death
 - **`tests/`** — Integration tests (`test_home_access.rs`, `test_npm_project.rs`, `test_profiles.rs`, `test_coding_agent.rs`, `test_coding_agent_live.rs`, `test_network.rs`, `test_disk_io.rs`)
 - **`.cargo/config.toml`** — Cargo aliases (`coverage`, `coverage-html`)
@@ -207,4 +211,4 @@ When a commit removes or renames a key type or function named in this file, upda
 
 - **Linux only**: Depends on `systemd-run` and `execvp`.
 - **Environment escaping**: Legacy capture uses literal double quotes (`--setenv=KEY="VAL"`). The coding-agent profile instead passes separate `KEY=value` arguments through `env -i`, with systemd environment expansion disabled.
-- **Execvp**: Without descriptor transfer, `systemd-run` replaces Playpen. With `--inherit-fd`, Playpen supervises it until service completion, while an internal receiver execs the actual command with the transferred descriptors. Descriptor numbers may change; open-file descriptions and flock ownership are preserved. `--pass-env NAME` forwards only selected names without putting their values in argv.
+- **Execvp**: For ordinary launches, `systemd-run` replaces Playpen. With `--inherit-fd`, Playpen supervises it until service completion, while an internal receiver execs the actual command with the transferred descriptors. Descriptor numbers may change; open-file descriptions and flock ownership are preserved. `--pass-env NAME` forwards only selected names without putting their values in argv.

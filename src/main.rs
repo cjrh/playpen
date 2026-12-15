@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+mod broker;
 mod inherited;
 mod watch;
 
@@ -441,7 +442,7 @@ fn agent_environment(cli: &Run) -> Result<Vec<String>> {
 const PROFILE_HELP: &str = "Use a predefined resource and filesystem profile. Valid profiles: cargo, npm, pytest, python, uv, go, make, coding-agent, shell";
 
 #[derive(Parser)]
-#[command(version, about, long_about = None, after_help = "Observe access and resources: playpen watch [OPTIONS] -- COMMAND [ARGS...]\nUse playpen watch --help for details.")]
+#[command(version, about, long_about = None, after_help = "Observe access and resources: playpen watch [OPTIONS] -- COMMAND [ARGS...]\nUse playpen watch --help for details.\nRun a permitted host command: playpen remote COMMAND [ARGS...]")]
 struct Run {
     #[clap(short, long)]
     memory_limit: Option<String>,
@@ -486,6 +487,19 @@ struct Run {
     /// Pass an open descriptor into the service, preserving its open-file description.
     #[arg(long, value_name = "FD", requires = "unit")]
     inherit_fd: Vec<i32>,
+
+    /// Allow host commands by name (repeatable, comma-separated). Enables playpen remote.
+    #[arg(
+        long,
+        value_name = "NAME",
+        value_delimiter = ',',
+        conflicts_with = "inherit_fd"
+    )]
+    sockallow: Vec<String>,
+
+    /// Deny a command or exact arguments, with optional trailing * (repeatable).
+    #[arg(long, value_name = "RULE", requires = "sockallow")]
+    sockdeny: Vec<String>,
 
     /// Forward a selected environment variable by name, without its value in argv.
     #[arg(long, value_name = "NAME")]
@@ -914,6 +928,15 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os();
     let executable = args.next().unwrap();
     let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("remote")) {
+        let argv = args
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| anyhow::anyhow!("remote arguments must be UTF-8"))
+            })
+            .collect::<Result<_>>()?;
+        std::process::exit(broker::client(argv)?);
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--watch-finalize")) {
         let path = args.next().context("missing accounting destination")?;
         return watch::finalize(Path::new(&path));
@@ -932,6 +955,13 @@ fn launch(
     watch_report: Option<Option<PathBuf>>,
     watch_path_depth: Option<usize>,
 ) -> Result<()> {
+    if !cli.sockallow.is_empty() {
+        if watch_report.is_some() {
+            bail!("watch does not support --sockallow");
+        }
+        cli.unit
+            .get_or_insert_with(|| format!("playpen-remote-{}.service", std::process::id()));
+    }
     if watch_report.is_some() {
         if cli.command_and_args.is_empty() {
             bail!("watch requires a command; use playpen watch -- COMMAND [ARGS...]");
@@ -985,7 +1015,7 @@ fn launch(
     if !cli.pass_env.is_empty() && cli.profile.as_deref() != Some("coding-agent") {
         bail!("--pass-env currently requires --profile coding-agent");
     }
-    let config = Config::resolve(&cli)?;
+    let mut config = Config::resolve(&cli)?;
 
     let mut parts = vec!["systemd-run".to_string()];
     let base_command = "--user --same-dir --wait --pipe";
@@ -1034,6 +1064,7 @@ fn launch(
     }
 
     parts.extend(config.to_systemd_args());
+    let broker = broker::Broker::prepare(&cli, &mut parts, &mut config.command_prefix)?;
     // The receiver runs before env -i and forwards the received descriptors
     // through exec. Its private socket directory is exposed explicitly even
     // with PrivateTmp/ProtectHome enabled.
@@ -1067,6 +1098,11 @@ fn launch(
         let rendered: Vec<String> = parts.iter().map(|s| shell_quote(s)).collect();
         println!("{}", rendered.join(" "));
         return Ok(());
+    }
+
+    if let Some(broker) = broker {
+        let status = broker.run(&parts, cli.unit.as_deref().unwrap())?;
+        std::process::exit(status);
     }
 
     if let Some(transfer) = transfer {
