@@ -223,8 +223,7 @@ variable by name through systemd and into the sanitized child environment.
 Its value does not appear in Playpen's command arguments or dry-run output,
 even with `--capture-env true`. The child's environment still contains the
 value, so this is not protection from the child itself. Host session-bus and
-SSH-agent variables cannot be forwarded this way. Ordinary profile defaults
-and the existing GH_TOKEN forwarding continue to apply.
+SSH-agent variables cannot be forwarded this way.
 
 Example (descriptor 9 must already be open and inheritable):
 
@@ -378,7 +377,7 @@ useful ;).
 | `uv` | Python uv dependency management | 256M | 200% | disabled |
 | `go` | Go builds and tests | 512M | 300% | **enabled** |
 | `make` | C/C++ make/cmake builds | 2G | 300% | disabled |
-| `coding-agent` | AI coding agents (claude, codex, gemini, pi, etc.) | 4G | 200% | disabled |
+| `coding-agent` | AI coding agents (agy, claude, codex, gemini, pi) | 4G | 200% | disabled |
 | `shell` | Interactive shell/terminal session | 4G | unlimited | disabled |
 
 ### Basic Usage
@@ -428,6 +427,7 @@ Run it from a project directory, not home or a configuration directory:
 playpen --profile coding-agent -- pi
 playpen --profile coding-agent -- codex
 playpen --profile coding-agent -- gemini
+playpen --profile coding-agent -- agy
 ```
 
 Install and sign in to your agents on the host first. Existing paths are
@@ -439,8 +439,13 @@ detected; missing paths are skipped, not created:
 | Read-write | `~/.pi/agent`, `~/.pi/context-mode`, `~/.pi/web-search-cache`, `~/.pi/web-search.json` |
 | Read-write | `~/.cargo/registry`, `~/.cargo/git` (not Cargo credentials/config) |
 | Read-only | **All of `~/.agents/`**, `~/.cargo/bin`, `~/.rustup`, `~/.local/share/claude` |
-| Read-only | Detected `claude`, `codex`, `gemini`, `pi`, `node`, `uv`, `rtk`, and `gh` executables from PATH; standard npm installation `bin` and `node_modules` directories |
-| Read-only | GitHub CLI configuration: `$GH_CONFIG_DIR`, otherwise `$XDG_CONFIG_HOME/gh`, otherwise `~/.config/gh` |
+| Read-only | Detected `agy`, `claude`, `codex`, `gemini`, `pi`, `node`, `uv`, `rtk`, and `gh` executables from PATH; standard npm installation `bin` and `node_modules` directories |
+| Read-only | Antigravity CLI (`agy`) scope file `~/.config/antigravity/credential-user-scope` |
+
+Antigravity CLI stores its state under `~/.gemini`. When the first `pi` on PATH
+links to `~/.pi/agent/bin/pi`, Playpen puts that managed bin directory before
+the link in the service PATH so Pi can locate its installation relative to
+the launcher.
 
 These are **shared host directories for every detected agent**, not just the
 agent being launched. Their credentials, history, settings, plugins, and
@@ -458,7 +463,7 @@ Git identity can be supplied per command, or deliberately exposed with
 The child starts with `env -i`, clearing the systemd user manager's environment
 as well as avoiding shell-secret capture. Only home/user identity, terminal and
 locale variables, a canonicalized PATH, `/bin/sh`, private `/tmp` caches,
-Claude/GitHub config-directory settings, and an explicitly supplied `GH_TOKEN`
+and the Claude configuration directory
 are supplied. This resolves version-manager
 PATH aliases without mounting `/run/user`. `--capture-path false` uses a system
 PATH. **`--capture-env true` deliberately opts back into shell environment
@@ -469,34 +474,25 @@ and the corresponding environment assignment.
 
 #### GitHub CLI access
 
-`gh` is discovered on **PATH**; no personal installation directory is hard-coded.
-Native executables are mounted individually rather than exposing their siblings.
-Only the resolved GitHub config directory is mounted, not all of `~/.config` or
-`XDG_CONFIG_HOME`. It must be a dedicated absolute directory; broad paths and
-unreviewed symlinks are rejected. Missing configuration is not created.
+Playpen discovers the `gh` executable on PATH. The coding-agent profile
+doesn't mount the host's GitHub CLI configuration or forward `GH_CONFIG_DIR`,
+`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`,
+even with `--capture-env true`. Explicit `--pass-env` and filesystem mounts
+still apply. Keep credentials outside the workspace and shared directories.
 
-File-backed logins work through this read-only mount. **Read-only configuration
-does not mean read-only GitHub access**: the sandbox can use the stored token's
-full permissions, including remote writes. Local login/logout, config changes,
-and extension installation should be done outside playpen.
-
-Keyring-backed logins need an explicit per-run token because the host keyring
-and user bus stay hidden:
+If you use [Remote Commander](https://github.com/cjrh/remote-commander),
+share its client and Unix socket to request host-side commands under its
+permission rules. For example, with the server running and the client installed:
 
 ```bash
-GH_TOKEN="$(gh auth token)" playpen --profile coding-agent -- pi
-# Or use gh directly:
-GH_TOKEN="$(gh auth token)" playpen --profile coding-agent -- gh repo view
+playpen --profile coding-agent \
+  --ro "$HOME/.local/bin/remote-command" \
+  --ro "$XDG_RUNTIME_DIR/remote-commander/control.sock" \
+  -- "$HOME/.local/bin/remote-command" gh status
 ```
 
-Playpen never queries the keyring itself. If the launching shell supplies a
-nonempty `GH_TOKEN`, the coding-agent profile forwards it by name through
-`systemd-run --setenv=GH_TOKEN`. GNU `env -S` then retains only that token while
-clearing the inherited environment. Its value is **not embedded in command
-arguments or dry-run output**, including with `--capture-env true`. The token
-is still available to sandboxed processes through their environment, as intended;
-do not treat it as hidden from the agent. Other shell tokens are not automatically
-forwarded. This feature requires GNU `env` with `--split-string` support.
+The broker returns command output to the agent. Review its permissions before
+sharing the socket.
 
 #### Claude Code: one-time setup
 
@@ -912,7 +908,7 @@ Additional requirements depend on the feature:
 | Feature | System requirements |
 |---------|---------------------|
 | `playpen watch` | `strace` on PATH and the unified cgroup v2 hierarchy mounted at `/sys/fs/cgroup`. The host must permit tracing child processes with `ptrace`; restrictive containers or security policies may block it. |
-| `--profile coding-agent` | systemd **254+** (for `--expand-environment=no`) and GNU coreutils `env` with `-S` support (for forwarding `GH_TOKEN`). |
+| `--profile coding-agent` | systemd **254+** (for `--expand-environment=no`) and GNU coreutils `env` with `-S` support (for `--pass-env`). |
 | `--inherit-fd` | Linux Unix-domain sockets with `SCM_RIGHTS` descriptor passing; no additional external tool beyond systemd. |
 
 Install `strace` before using watch mode, for example:
@@ -968,6 +964,7 @@ the access boundary and Claude's one-time configuration setup.
 playpen --profile coding-agent -- pi
 playpen --profile coding-agent -- codex
 playpen --profile coding-agent -- gemini
+playpen --profile coding-agent -- agy
 # After the documented host setup:
 playpen --profile coding-agent -- claude
 ```

@@ -116,13 +116,7 @@ fn detects_existing_agent_state_without_unrelated_credentials() {
             "{path}: {output}"
         );
     }
-    for path in [
-        ".agents",
-        ".cargo/bin",
-        ".rustup",
-        ".local/share/claude",
-        ".config/gh",
-    ] {
+    for path in [".agents", ".cargo/bin", ".rustup", ".local/share/claude"] {
         assert!(output.contains(&format!(
             "-pBindReadOnlyPaths={}/{}",
             w.home.path().display(),
@@ -130,6 +124,7 @@ fn detects_existing_agent_state_without_unrelated_credentials() {
         )));
     }
     for path in [
+        ".config/gh",
         ".ssh",
         ".aws",
         ".kube",
@@ -410,33 +405,50 @@ fn missing_agent_command_cannot_print_the_token_environment() {
 }
 
 #[test]
-fn explicit_gh_token_is_referenced_by_name_never_rendered() {
+fn github_credentials_require_explicit_opt_in_even_with_env_capture() {
     let w = Workspace::new();
     for capture in ["false", "true"] {
-        w.command()
-            .env("GH_TOKEN", "secret-$literal with spaces")
-            .args([
-                "--profile",
-                "coding-agent",
-                "--capture-env",
-                capture,
-                "--dry-run",
-                "--",
-                "gh",
-                "api",
-                "user",
-            ])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("--setenv=GH_TOKEN "))
-            .stdout(predicate::str::contains("GH_TOKEN=${GH_TOKEN}"))
-            .stdout(predicate::str::contains("secret-$literal").not());
-    }
-    w.dry_run()
-        .env("GH_TOKEN", "")
+        let mut cmd = w.command();
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_CONFIG_DIR",
+        ] {
+            cmd.env(key, "synthetic-github-secret");
+        }
+        cmd.args([
+            "--profile",
+            "coding-agent",
+            "--capture-env",
+            capture,
+            "--dry-run",
+            "--",
+            "echo",
+        ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("--setenv=GH_TOKEN").not());
+        .stdout(predicate::str::contains("synthetic-github-secret").not())
+        .stdout(predicate::str::contains("GH_TOKEN").not())
+        .stdout(predicate::str::contains("GH_CONFIG_DIR").not());
+    }
+    w.command()
+        .env("GH_TOKEN", "synthetic-github-secret")
+        .args([
+            "--profile",
+            "coding-agent",
+            "--pass-env",
+            "GH_TOKEN",
+            "--dry-run",
+            "--",
+            "echo",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--setenv=GH_TOKEN ").count(1))
+        .stdout(predicate::str::contains("GH_TOKEN=${GH_TOKEN}"))
+        .stdout(predicate::str::contains("synthetic-github-secret").not());
 }
 
 #[test]
@@ -468,7 +480,7 @@ fn discovers_gh_on_path_without_mounting_sibling_tools() {
 }
 
 #[test]
-fn gh_config_location_follows_gh_then_xdg_then_home() {
+fn github_configuration_is_never_automatically_mounted() {
     let w = Workspace::new();
     for dir in [".config/gh", "xdg/gh", "custom-$literal"] {
         w.directory(dir);
@@ -488,15 +500,8 @@ fn gh_config_location_follows_gh_then_xdg_then_home() {
         let expected = w.home.path().join(expected);
         cmd.assert()
             .success()
-            .stdout(predicate::str::contains(format!(
-                "-pBindReadOnlyPaths={}",
-                expected.display()
-            )))
-            .stdout(predicate::str::contains(format!(
-                "GH_CONFIG_DIR={}",
-                expected.display()
-            )))
-            .stdout(predicate::str::contains(format!("-pBindPaths={}", expected.display())).not())
+            .stdout(predicate::str::contains(expected.display().to_string()).not())
+            .stdout(predicate::str::contains("GH_CONFIG_DIR=").not())
             .stdout(predicate::str::contains("XDG_CONFIG_HOME=").not());
     }
 }
@@ -515,30 +520,13 @@ fn absent_gh_config_is_not_mounted_or_created() {
 }
 
 #[test]
-fn gh_config_rejects_broad_paths_and_unreviewed_symlinks() {
+fn custom_gh_config_cannot_be_the_writable_workspace() {
     let w = Workspace::new();
-    w.directory(".config");
-    w.directory(".ssh");
-    for path in [
-        w.home.path().to_path_buf(),
-        w.home.path().join(".config"),
-        w.home.path().join(".ssh"),
-        Path::new("relative").to_path_buf(),
-        Path::new("/run/user").to_path_buf(),
-    ] {
-        w.dry_run()
-            .env("GH_CONFIG_DIR", path)
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains(
-                "dedicated absolute GitHub CLI configuration directory",
-            ));
-    }
-    symlink(w.home.path().join(".ssh"), w.home.path().join(".config/gh")).unwrap();
     w.dry_run()
+        .env("GH_CONFIG_DIR", w.home.path().join("project"))
         .assert()
         .failure()
-        .stderr(predicate::str::contains("automatic coding-agent mount"));
+        .stderr(predicate::str::contains("project directory"));
 }
 
 #[test]
@@ -551,4 +539,42 @@ fn other_profiles_keep_legacy_environment_and_system_protection() {
         .stdout(predicate::str::contains("--setenv=PATH="))
         .stdout(predicate::str::contains("/usr/bin/env -i").not())
         .stdout(predicate::str::contains("ProtectSystem=").not());
+}
+
+#[test]
+fn managed_pi_uses_its_real_bin_and_agy_gets_only_its_scope_file() {
+    let w = Workspace::new();
+    let home = w.home.path();
+    for dir in ["bin", ".pi/agent/bin", ".config/antigravity"] {
+        w.directory(dir);
+    }
+    for file in ["bin/agy", ".pi/agent/bin/pi"] {
+        let path = home.join(file);
+        fs::write(&path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    symlink("../.pi/agent/bin/pi", home.join("bin/pi")).unwrap();
+    fs::write(
+        home.join(".config/antigravity/credential-user-scope"),
+        "scope",
+    )
+    .unwrap();
+    let h = home.display();
+    w.dry_run()
+        .env("PATH", home.join("bin"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "PATH={h}/.pi/agent/bin:{h}/bin"
+        )))
+        .stdout(predicate::str::contains(format!("-pBindReadOnlyPaths={h}/bin/pi")).not())
+        .stdout(predicate::str::contains(format!(
+            "-pBindReadOnlyPaths={h}/bin/agy"
+        )))
+        .stdout(predicate::str::contains(format!(
+            "-pBindReadOnlyPaths={h}/.config/antigravity/credential-user-scope"
+        )))
+        .stdout(
+            predicate::str::contains(format!("-pBindReadOnlyPaths={h}/.config/antigravity ")).not(),
+        );
 }

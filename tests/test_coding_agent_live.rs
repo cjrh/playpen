@@ -17,6 +17,9 @@ fn agent_boundary_and_npm_symlinks_work_in_a_real_service() {
         "project",
         ".agents/skills",
         ".codex",
+        ".gemini/antigravity-cli",
+        ".config/antigravity",
+        ".pi/agent/bin",
         ".claude",
         ".config/gh",
         "custom-tools",
@@ -38,22 +41,46 @@ fn agent_boundary_and_npm_symlinks_work_in_a_real_service() {
     .unwrap();
     fs::write(home.path().join(".config/unrelated-secret"), "hidden").unwrap();
     fs::write(home.path().join("custom-tools/private-tool"), "hidden").unwrap();
+    fs::write(
+        home.path()
+            .join(".config/antigravity/credential-user-scope"),
+        "scope",
+    )
+    .unwrap();
+    let agy = home.path().join("custom-tools/agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+set -eu
+scope="$HOME/.config/antigravity/credential-user-scope"
+test "$(cat "$scope")" = scope
+test ! -w "$scope"
+test -w "$HOME/.gemini/antigravity-cli"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+    let pi = home.path().join(".pi/agent/bin/pi");
+    fs::write(
+        &pi,
+        r#"#!/bin/sh
+test "$0" = "$HOME/.pi/agent/bin/pi" && test -w "$HOME/.pi/agent"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&pi, home.path().join("custom-tools/pi")).unwrap();
     let gh = home.path().join("custom-tools/gh");
     fs::write(
         &gh,
         r#"#!/usr/bin/python3
-import errno, os, pathlib, tempfile
-config = pathlib.Path(os.environ['GH_CONFIG_DIR'])
-assert (config / 'config.yml').read_text() == 'synthetic gh config'
-assert os.environ['GH_TOKEN'] == 'synthetic gh token $literal with spaces'
-assert not (config.parent / 'unrelated-secret').exists()
+import os, pathlib
+assert 'GH_CONFIG_DIR' not in os.environ
+assert 'GH_TOKEN' not in os.environ
+assert 'GITHUB_TOKEN' not in os.environ
+assert not (pathlib.Path.home() / '.config/gh').exists()
+assert not (pathlib.Path.home() / '.config/unrelated-secret').exists()
 assert not pathlib.Path(__file__).with_name('private-tool').exists()
-try:
-    with tempfile.NamedTemporaryFile(dir=config): pass
-except OSError as e:
-    assert e.errno in (errno.EROFS, errno.EACCES, errno.EPERM), e
-else:
-    raise AssertionError('gh config is writable')
 "#,
     )
     .unwrap();
@@ -69,7 +96,8 @@ assert 'PLAYPEN_TEST_SECRET' not in os.environ
 assert sys.argv[1] == '$UNCHANGED'
 assert pathlib.Path(__file__).resolve().with_name('sibling.txt').read_text() == 'imports work'
 assert (home / '.agents/instructions.md').read_text() == 'shared instructions'
-subprocess.run(['gh'], check=True)
+for tool in ['gh', 'agy', 'pi']:
+    subprocess.run([tool], check=True)
 for path in [pathlib.Path.cwd(), home / '.codex', home / '.claude', pathlib.Path('/tmp')]:
     with tempfile.NamedTemporaryFile(dir=path) as f:
         f.write(b'probe')
@@ -99,7 +127,7 @@ assert (cgroup / 'cpu.max').read_text().split() == ['200000', '100000']
 print('PASS: filesystem, environment, sockets, resource limits, npm links, Claude atomic writes')
 "##).unwrap();
     fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
-    symlink(&entry, home.path().join("prefix/bin/pi")).unwrap();
+    symlink(&entry, home.path().join("prefix/bin/codex")).unwrap();
     symlink(
         home.path().join("prefix"),
         home.path().join("runtime-alias"),
@@ -119,8 +147,9 @@ print('PASS: filesystem, environment, sockets, resource limits, npm links, Claud
             ),
         )
         .env("PLAYPEN_TEST_SECRET", "never-forward")
+        .env("GITHUB_TOKEN", "synthetic github token")
         .env("GH_TOKEN", "synthetic gh token $literal with spaces")
-        .args(["--profile", "coding-agent", "--", "pi", "$UNCHANGED"])
+        .args(["--profile", "coding-agent", "--", "codex", "$UNCHANGED"])
         .output()
         .unwrap();
     assert!(

@@ -107,7 +107,7 @@ Profiles bundle resource limits and filesystem access for common tools. There ar
 | `uv` | 256M | 200% | disabled | tmpfs | rw: `~/.cache/uv`, `~/.local/share/uv` |
 | `go` | 512M | 300% | **enabled** | tmpfs | rw: `~/go`, `~/.cache/go-build` |
 | `make` | 2G | 300% | disabled | tmpfs | — |
-| `coding-agent` | 4G | 200% | disabled | tmpfs | rw: detected agent state + Cargo caches; ro: `~/.agents`, gh config, toolchains + PATH-detected executables; no SSH/git config |
+| `coding-agent` | 4G | 200% | disabled | tmpfs | rw: detected agent state + Cargo caches; ro: `~/.agents`, toolchains + PATH-detected executables; no SSH/git/gh config |
 | `shell` | 4G | unlimited | disabled | **read-only** | rw: `~/.local/share`, `~/.cache`, `~/.local/bin` |
 
 Profile paths containing `$HOME` and `$UID` are expanded at runtime via `shellexpand`. Non-existent paths are silently skipped (not added as bind mounts).
@@ -135,13 +135,11 @@ mounted nor copied because file binds cannot support atomic replacement.
 Systemd 254+ is required for this profile's `--expand-environment=no`.
 
 `gh` is discovered on PATH, never through a hard-coded personal location.
-`github_config_dir` follows GH_CONFIG_DIR > XDG_CONFIG_HOME/gh > ~/.config/gh;
-only that directory is exposed read-only. File-backed credentials permit remote
-writes within their token permissions; the host keyring/user bus remain hidden.
-An explicitly supplied nonempty GH_TOKEN is forwarded by name using
-`--setenv=GH_TOKEN` and GNU `env -S '-- GH_TOKEN=${GH_TOKEN}'`. Never put its value
-in command arguments/dry-run output, even with full environment capture. Playpen
-must not query the host keyring itself. Other shell tokens still require opt-in.
+The coding-agent profile never automatically mounts GitHub CLI config.
+Exclude GH_CONFIG_DIR, GH_TOKEN, GITHUB_TOKEN, GH_ENTERPRISE_TOKEN and
+GITHUB_ENTERPRISE_TOKEN even during environment capture. Explicit --pass-env
+still forwards selected names. Playpen must not query the host keyring.
+Remote Commander client and socket mounts are opt-in through the launcher.
 
 ### Resource Limits
 
@@ -159,7 +157,7 @@ All tests are integration tests in the `tests/` directory:
 - **`tests/test_npm_project.rs`** — 5 tests for npm-specific sandboxing (requires npm/node on the system; skips if unavailable)
 - **`tests/test_profiles.rs`** — 13 tests for profile dry-run output, override precedence (explicit flags beat the profile, order-independent), unknown profile errors, and path accumulation
 - **`tests/test_coding_agent.rs`** — isolated dry-run tests for agent discovery, credential exclusions, environment policy, symlink/workspace guards, and overrides
-- **`tests/test_coding_agent_live.rs`** — ignored live test using synthetic agent state: filesystem/environment/socket boundaries, enforced resource limits, npm symlinks, Claude atomic writes, and gh executable/config/token access
+- **`tests/test_coding_agent_live.rs`** — ignored live test using synthetic agent state: filesystem/environment/socket boundaries, enforced resource limits, npm symlinks, Claude atomic writes, and gh executable access with configuration and tokens excluded
 - **`tests/test_network.rs`** — 23 tests for network-control flags (`--private-network`, `--ip-allow`/`--ip-deny`, `--socket-bind-allow`/`--socket-bind-deny`); all use `--dry-run` and run everywhere
 - **`tests/test_disk_io.rs`** — 8 tests for disk I/O bandwidth flags (`--disk-limit`/`-d`, `--disk-read`, `--disk-write`), including direction override precedence; all use `--dry-run` and run everywhere
 

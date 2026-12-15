@@ -162,6 +162,7 @@ const PROFILES: &[Profile] = &[
             "$HOME/.cargo/bin",
             "$HOME/.rustup",
             "$HOME/.local/share/claude",
+            "$HOME/.config/antigravity/credential-user-scope",
         ],
     },
     Profile {
@@ -241,11 +242,23 @@ fn validate_agent_workspace() -> Result<()> {
         .canonicalize()
         .context("resolve HOME for coding-agent")?;
     let cwd = std::env::current_dir().context("resolve coding-agent working directory")?;
+    // The writable workspace must not itself be a GitHub config directory.
+    let nonempty = |key| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let gh_config = nonempty("GH_CONFIG_DIR")
+        .or_else(|| nonempty("XDG_CONFIG_HOME").map(|dir| dir.join("gh")))
+        .unwrap_or_else(|| home.join(".config/gh"));
     let sensitive = [
         ".ssh", ".aws", ".kube", ".docker", ".config", ".gnupg", ".local", ".cache", ".cargo",
         ".rustup", ".pi", ".claude", ".codex", ".gemini", ".agents",
     ];
     if home.starts_with(&cwd)
+        || gh_config
+            .canonicalize()
+            .is_ok_and(|dir| cwd.starts_with(dir))
         || sensitive.iter().any(|name| {
             let path = home.join(name);
             cwd.starts_with(&path)
@@ -272,6 +285,21 @@ fn agent_search_path() -> Result<String> {
             paths.push(path);
         }
     }
+    // A file bind flattens ~/bin/pi. The managed launcher locates install/
+    // relative to its own path, so resolve it from its real bin directory.
+    let managed = PathBuf::from(expand_path("$HOME/.pi/agent/bin/pi"));
+    if let Some(index) = paths.iter().position(|dir| {
+        dir.join("pi")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }) {
+        let entry = paths[index].join("pi");
+        if entry != managed && entry.canonicalize().is_ok_and(|target| target == managed) {
+            let bin = managed.parent().unwrap();
+            paths.retain(|p| p != bin);
+            paths.insert(index, bin.to_owned());
+        }
+    }
     std::env::join_paths(paths)
         .context("build coding-agent PATH")?
         .into_string()
@@ -282,7 +310,9 @@ fn agent_search_path() -> Result<String> {
 /// manager's data. npm CLIs need both bin symlinks and node_modules intact.
 fn discover_agent_tools(paths: &mut Vec<String>) -> Result<()> {
     let search = agent_search_path()?;
-    for name in ["claude", "codex", "gemini", "pi", "node", "uv", "rtk", "gh"] {
+    for name in [
+        "agy", "claude", "codex", "gemini", "pi", "node", "uv", "rtk", "gh",
+    ] {
         let Some(executable) = std::env::split_paths(&search)
             .filter(|p| p.is_absolute())
             .map(|p| p.join(name))
@@ -321,60 +351,21 @@ fn discover_agent_tools(paths: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Follow gh's Linux config precedence without mounting all of XDG_CONFIG_HOME.
-/// Inspect paths only; credential file contents never pass through playpen.
-fn github_config_dir() -> Result<PathBuf> {
-    let nonempty = |name| std::env::var_os(name).filter(|v| !v.is_empty());
-    let home = PathBuf::from(std::env::var_os("HOME").context("coding-agent requires HOME")?);
-    let path = if let Some(dir) = nonempty("GH_CONFIG_DIR") {
-        PathBuf::from(dir)
-    } else if let Some(dir) = nonempty("XDG_CONFIG_HOME") {
-        PathBuf::from(dir).join("gh")
-    } else {
-        home.join(".config/gh")
-    };
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        || home.starts_with(&path)
-        || path == home.join(".config")
-        || path == home.join(".local")
-        || path == home.join(".local/share")
-        || [".ssh", ".aws", ".kube", ".docker", ".gnupg"]
-            .iter()
-            .any(|p| path.starts_with(home.join(p)))
-        || path.starts_with("/run")
-    {
-        bail!("GH_CONFIG_DIR must name a dedicated absolute GitHub CLI configuration directory, not a broad or credential directory");
-    }
-    if path.exists() && !path.is_dir() {
-        bail!(
-            "GitHub CLI configuration path is not a directory: {}",
-            path.display()
-        );
-    }
-    if path
-        .canonicalize()
-        .is_ok_and(|p| std::env::current_dir().is_ok_and(|cwd| cwd.starts_with(p)))
-    {
-        bail!("coding-agent must run from a project directory, not the GitHub CLI configuration directory");
-    }
-    Ok(path)
-}
-
 /// env -i is necessary: not capturing the shell environment does not remove
 /// secrets already inherited from the systemd user manager.
-fn agent_environment(
-    cli: &Run,
-    gh_config: &Path,
-    forward_github_token: bool,
-) -> Result<Vec<String>> {
+fn agent_environment(cli: &Run) -> Result<Vec<String>> {
     let mut env = std::collections::BTreeMap::new();
     if cli.capture_env {
         for (key, value) in std::env::vars() {
             if key != "DBUS_SESSION_BUS_ADDRESS"
-                && key != "GH_TOKEN"
+                && !matches!(
+                    key.as_str(),
+                    "GH_CONFIG_DIR"
+                        | "GH_TOKEN"
+                        | "GITHUB_TOKEN"
+                        | "GH_ENTERPRISE_TOKEN"
+                        | "GITHUB_ENTERPRISE_TOKEN"
+                )
                 && !(key.starts_with("BASH_FUNC_") && key.ends_with("%%"))
             {
                 env.insert(key, value);
@@ -417,28 +408,18 @@ fn agent_environment(
         "/usr/local/bin:/usr/bin:/bin".to_string()
     };
     env.insert("PATH".to_string(), path);
-    env.insert(
-        "GH_CONFIG_DIR".to_string(),
-        gh_config
-            .to_str()
-            .context("GitHub CLI configuration path must be UTF-8")?
-            .to_string(),
-    );
     // Claude's legacy ~/.claude.json needs sibling lock files and atomic
     // replacement. Use the mounted directory instead; never copy credentials.
     let home = std::env::var("HOME").context("read HOME for coding-agent")?;
     env.entry("CLAUDE_CONFIG_DIR".to_string())
         .or_insert_with(|| format!("{home}/.claude"));
     let mut prefix = vec!["/usr/bin/env".to_string(), "-i".to_string()];
-    let mut forwarded = cli.pass_env.clone();
-    if forward_github_token && !forwarded.iter().any(|key| key == "GH_TOKEN") {
-        forwarded.push("GH_TOKEN".to_string());
-    }
+    let forwarded = &cli.pass_env;
     if !forwarded.is_empty() {
         // GNU env expands this from the service environment without exposing
-        // the token in ExecStart, process arguments, or --dry-run output.
+        // values in ExecStart, process arguments, or --dry-run output.
         // Expansion is literal: spaces/metacharacters in values aren't parsed.
-        for key in &forwarded {
+        for key in forwarded {
             env.remove(key);
         }
         let assignments = forwarded
@@ -628,8 +609,6 @@ struct Config {
     protect_system: Option<String>,
     /// An env -i command prefix for the coding-agent profile; empty otherwise.
     command_prefix: Vec<String>,
-    /// Forward only the name to systemd-run; never put its secret value in argv.
-    forward_github_token: bool,
     private_tmp: bool,
     private_devices: bool,
     protect_kernel_tunables: bool,
@@ -669,7 +648,6 @@ impl Config {
             protect_home: None,
             protect_system: None,
             command_prefix: Vec::new(),
-            forward_github_token: false,
             private_tmp: true,
             private_devices: true,
             protect_kernel_tunables: true,
@@ -696,16 +674,12 @@ impl Config {
             c.private_network = p.private_network;
             c.bind_cwd = true;
             if p.agent_access {
-                // Otherwise env would print its environment, including GH_TOKEN.
+                // Otherwise env would print its environment, including explicitly passed secrets.
                 if cli.command_and_args.is_empty() && !cli.dry_run {
                     bail!("coding-agent requires a command after --");
                 }
                 validate_agent_workspace()?;
-                let gh_config = github_config_dir()?;
-                c.forward_github_token =
-                    std::env::var_os("GH_TOKEN").is_some_and(|v| !v.is_empty());
-                c.command_prefix = agent_environment(cli, &gh_config, c.forward_github_token)?;
-                push_agent_mount(&mut c.bind_ro_paths, &gh_config, &cli.ro_paths)?;
+                c.command_prefix = agent_environment(cli)?;
                 for path in p.rw_paths {
                     push_agent_path(&mut c.bind_paths, path, &cli.rw_paths)?;
                 }
@@ -1031,9 +1005,6 @@ fn launch(
         // The coding-agent profile clears even the user manager's environment.
         // Prevent systemd-run from expanding '$' in the env assignments/command.
         parts.push("--expand-environment=no".to_string());
-        if config.forward_github_token {
-            parts.push("--setenv=GH_TOKEN".to_string());
-        }
     } else if cli.capture_env {
         for (key, value) in std::env::vars() {
             // Skip the environment variables that systemd-run sets
