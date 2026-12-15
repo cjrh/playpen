@@ -425,7 +425,7 @@ Run it from a project directory, not home or a configuration directory:
 
 ```bash
 playpen --profile coding-agent -- pi
-playpen --profile coding-agent -- codex
+playpen --profile coding-agent -- codex --no-daemon
 playpen --profile coding-agent -- gemini
 playpen --profile coding-agent -- agy
 ```
@@ -493,6 +493,28 @@ playpen --profile coding-agent \
 
 The broker returns command output to the agent. Review its permissions before
 sharing the socket.
+
+#### Codex and nested sandboxes
+
+Use `--no-daemon` to run Codex inside Playpen. Playpen's private `/tmp` can
+hide the shared Codex daemon's socket and cause startup to hang.
+
+Codex also sandboxes the commands it runs. Its network restrictions can block
+`remote-command` with `Operation not permitted` even when the socket is visible.
+If you encounter this conflict, you can let Playpen handle sandboxing for
+this session:
+
+```bash
+playpen --profile coding-agent \
+  --ro "$HOME/.local/bin/remote-command" \
+  --ro "$XDG_RUNTIME_DIR/remote-commander/control.sock" \
+  -- codex --no-daemon --sandbox danger-full-access
+```
+
+The [Codex sandbox flag](https://developers.openai.com/codex/cli/reference)
+leaves the approval policy unchanged. Commands now have all the access Playpen
+grants, including network access and write access to shared agent state.
+Omit `--sandbox danger-full-access` when you don't need that access.
 
 #### Claude Code: one-time setup
 
@@ -976,7 +998,7 @@ the access boundary and Claude's one-time configuration setup.
 
 ```bash
 playpen --profile coding-agent -- pi
-playpen --profile coding-agent -- codex
+playpen --profile coding-agent -- codex --no-daemon
 playpen --profile coding-agent -- gemini
 playpen --profile coding-agent -- agy
 # After the documented host setup:
