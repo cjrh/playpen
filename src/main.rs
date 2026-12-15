@@ -148,6 +148,8 @@ const PROFILES: &[Profile] = &[
         private_network: None,
         rw_paths: &[
             "$HOME/.claude",
+            "$HOME/.local/state/claude/locks",
+            "$HOME/.config/antigravity",
             "$HOME/.codex",
             "$HOME/.gemini",
             "$HOME/.pi/agent",
@@ -162,7 +164,6 @@ const PROFILES: &[Profile] = &[
             "$HOME/.cargo/bin",
             "$HOME/.rustup",
             "$HOME/.local/share/claude",
-            "$HOME/.config/antigravity/credential-user-scope",
         ],
     },
     Profile {

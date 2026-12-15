@@ -440,7 +440,7 @@ detected; missing paths are skipped, not created:
 | Read-write | `~/.cargo/registry`, `~/.cargo/git` (not Cargo credentials/config) |
 | Read-only | **All of `~/.agents/`**, `~/.cargo/bin`, `~/.rustup`, `~/.local/share/claude` |
 | Read-only | Detected `agy`, `claude`, `codex`, `gemini`, `pi`, `node`, `uv`, `rtk`, and `gh` executables from PATH; standard npm installation `bin` and `node_modules` directories |
-| Read-only | Antigravity CLI (`agy`) scope file `~/.config/antigravity/credential-user-scope` |
+| Read-write | `~/.config/antigravity` and `~/.local/state/claude/locks` |
 
 Antigravity CLI stores its state under `~/.gemini`. When the first `pi` on PATH
 links to `~/.pi/agent/bin/pi`, Playpen puts that managed bin directory before
@@ -500,14 +500,13 @@ Claude's legacy `~/.claude.json` needs sibling lock files and atomic replacement
 Binding that one file cannot support those operations, and making home writable
 would defeat the boundary. The profile therefore sets
 `CLAUDE_CONFIG_DIR="$HOME/.claude"` and does **not** mount or copy the legacy file.
-Initialize this configuration on the host before using the profile:
+Complete the welcome prompts once inside the profile, even if the existing
+Claude login is already recognized. Create missing directories on the host first.
 
 ```bash
-# Outside playpen: initialize/sign in with this config location.
-CLAUDE_CONFIG_DIR="$HOME/.claude" claude
-
-# Then run from your project.
+mkdir -p ~/.claude ~/.local/state/claude/locks
 playpen --profile coding-agent -- claude
+playpen --profile coding-agent -- claude auth status
 ```
 
 The relocated `.claude.json` lives inside the mounted `.claude` directory.
@@ -516,6 +515,21 @@ For a separate configuration, initialize it on the host and use
 `--rw /absolute/config-dir -- env CLAUDE_CONFIG_DIR=/absolute/config-dir claude`.
 Individual file mounts such as Pi's optional `web-search.json` likewise cannot
 be atomically replaced; edit such global settings outside the sandbox.
+
+#### Antigravity CLI: one-time setup
+
+The desktop keyring stays private. Agy uses file-based storage under
+`~/.gemini/antigravity-cli` and can update its scope in `~/.config/antigravity`.
+Sign in once inside Playpen, following the browser instructions in your terminal.
+
+```bash
+mkdir -p -m 700 ~/.gemini ~/.config/antigravity
+playpen --profile coding-agent -- agy login --no-browser
+playpen --profile coding-agent -- agy login --status
+```
+
+All processes using this profile can read and modify these shared agent
+directories, including saved logins and plugin settings.
 
 #### Boundary and overrides
 

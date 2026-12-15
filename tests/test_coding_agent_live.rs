@@ -21,6 +21,7 @@ fn agent_boundary_and_npm_symlinks_work_in_a_real_service() {
         ".config/antigravity",
         ".pi/agent/bin",
         ".claude",
+        ".local/state/claude/locks",
         ".config/gh",
         "custom-tools",
         "prefix/bin",
@@ -28,6 +29,7 @@ fn agent_boundary_and_npm_symlinks_work_in_a_real_service() {
     ] {
         fs::create_dir_all(home.path().join(path)).unwrap();
     }
+    fs::write(home.path().join(".claude.json"), "legacy").unwrap();
     fs::write(home.path().join("hidden-sentinel"), "private").unwrap();
     fs::write(
         home.path().join(".agents/instructions.md"),
@@ -54,7 +56,9 @@ fn agent_boundary_and_npm_symlinks_work_in_a_real_service() {
 set -eu
 scope="$HOME/.config/antigravity/credential-user-scope"
 test "$(cat "$scope")" = scope
-test ! -w "$scope"
+printf updated > "$scope.tmp"
+mv "$scope.tmp" "$scope"
+test ! -e "$HOME/.config/unrelated-secret"
 test -w "$HOME/.gemini/antigravity-cli"
 "#,
     )
@@ -109,6 +113,8 @@ for path in [home / '.agents', home / 'prefix/bin', pathlib.Path('/usr')]:
     else:
         raise AssertionError('unexpectedly writable: ' + str(path))
 # Claude can create sibling lock files and atomically replace its new config.
+with tempfile.NamedTemporaryFile(dir=home / '.local/state/claude/locks'): pass
+assert not (home / '.claude.json').exists()
 config = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.claude.json'
 config.with_suffix('.tmp').write_text('{}')
 config.with_suffix('.tmp').replace(config)

@@ -69,6 +69,8 @@ fn detects_existing_agent_state_without_unrelated_credentials() {
     let w = Workspace::new();
     for path in [
         ".claude",
+        ".local/state/claude/locks",
+        ".config/antigravity",
         ".codex",
         ".gemini",
         ".pi/agent",
@@ -102,6 +104,8 @@ fn detects_existing_agent_state_without_unrelated_credentials() {
     let output = String::from_utf8(output).unwrap();
     for path in [
         ".claude",
+        ".local/state/claude/locks",
+        ".config/antigravity",
         ".codex",
         ".gemini",
         ".pi/agent",
@@ -542,7 +546,7 @@ fn other_profiles_keep_legacy_environment_and_system_protection() {
 }
 
 #[test]
-fn managed_pi_uses_its_real_bin_and_agy_gets_only_its_scope_file() {
+fn managed_pi_uses_its_real_bin_and_agy_gets_its_config_directory() {
     let w = Workspace::new();
     let home = w.home.path();
     for dir in ["bin", ".pi/agent/bin", ".config/antigravity"] {
@@ -572,9 +576,7 @@ fn managed_pi_uses_its_real_bin_and_agy_gets_only_its_scope_file() {
             "-pBindReadOnlyPaths={h}/bin/agy"
         )))
         .stdout(predicate::str::contains(format!(
-            "-pBindReadOnlyPaths={h}/.config/antigravity/credential-user-scope"
+            "-pBindPaths={h}/.config/antigravity "
         )))
-        .stdout(
-            predicate::str::contains(format!("-pBindReadOnlyPaths={h}/.config/antigravity ")).not(),
-        );
+        .stdout(predicate::str::contains(format!("-pBindPaths={h}/.config ")).not());
 }

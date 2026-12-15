@@ -132,6 +132,9 @@ agent-to-agent credential boundary or a hostile-code/network sandbox. All of
 `~/.agents` is read-only. Claude uses `CLAUDE_CONFIG_DIR=$HOME/.claude`, with
 one-time host setup documented in README; legacy `~/.claude.json` is neither
 mounted nor copied because file binds cannot support atomic replacement.
+Claude locks under `~/.local/state/claude/locks` and Agy configuration under
+`~/.config/antigravity` are writable when present. Agy uses a separate
+file-based login inside the profile. Keep the desktop bus private.
 Systemd 254+ is required for this profile's `--expand-environment=no`.
 
 `gh` is discovered on PATH, never through a hard-coded personal location.
